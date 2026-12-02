@@ -10,18 +10,12 @@ from sklearn.preprocessing import StandardScaler
 import streamlit as st
 from style import apply_custom_theme, preprocess_toefl_data
 
-# ==========================================
-# KONFIGURASI HALAMAN
-# ==========================================
 st.set_page_config(
     page_title="Klasterisasi TOEFL Mahasiswa POLNES",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-# ==========================================
-# DEFINISI 9 FOLDER & WARNA TAB BERTUMPUK
-# ==========================================
 PAGES = [
     {"id": "home", "label": "Beranda", "bg": "#FAFDFB"},
     {"id": "business", "label": "Business Understanding", "bg": "#FAFDFB"},
@@ -40,23 +34,17 @@ if "active_tab" not in st.session_state:
 if "uploaded_file_cache" not in st.session_state:
     st.session_state["uploaded_file_cache"] = None
 
-# Terapkan Tema CSS Konsisten (#FAFDFB)
 apply_custom_theme("#FAFDFB")
 
-# ==========================================
-# OTOMATIS DETEKSI DARK MODE BROWSER / HP (AMAN UNTUK TEKS BERLATAR GELAP)
-# ==========================================
 st.markdown(
     """
     <style>
     @media (prefers-color-scheme: dark) {
-        /* Pertahankan latar utama mint terang #FAFDFB */
         .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
             background-color: #FAFDFB !important;
             color: #0A3D2E !important;
         }
 
-        /* Tombol tab navigasi atas */
         div[data-testid="stHorizontalBlock"] button[kind="secondary"],
         div[data-testid="stHorizontalBlock"] button[kind="secondary"] p {
             background-color: #1F2937 !important;
@@ -69,7 +57,6 @@ st.markdown(
             color: #FFFFFF !important;
         }
 
-        /* Dropdown / Selectbox */
         div[data-baseweb="select"] > div {
             background-color: #1F2937 !important;
             color: #FFFFFF !important;
@@ -81,7 +68,6 @@ st.markdown(
             fill: #FFFFFF !important;
         }
 
-        /* Teks di atas latar terang (#FAFDFB & kartu) tetap gelap kontras */
         [data-testid="stAppViewContainer"] > .main h1,
         [data-testid="stAppViewContainer"] > .main h2,
         [data-testid="stAppViewContainer"] > .main h3,
@@ -97,7 +83,6 @@ st.markdown(
             color: #0A3D2E !important;
         }
 
-        /* Jaga teks di elemen berlatar gelap (metric delta, tag code, dan alert box) tetap putih */
         [data-testid="stMetricDelta"],
         [data-testid="stMetricDelta"] *,
         code,
@@ -114,47 +99,88 @@ st.markdown(
 )
 
 
-# ==========================================
-# FUNGSI PEMBACAAN DATA TERPUSAT
-# ==========================================
-def load_toefl_data(uploaded_file):
+@st.cache_data
+def read_file_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
+    bio = io.BytesIO(file_bytes)
+    if file_name.endswith(".xlsx") or file_name.endswith(".xls"):
+        return pd.read_excel(bio)
+    return pd.read_csv(bio)
+
+
+def load_toefl_data(uploaded_file) -> pd.DataFrame:
     try:
         uploaded_file.seek(0)
-        if uploaded_file.name.endswith(".xlsx") or uploaded_file.name.endswith(
-            ".xls"
-        ):
-            df = pd.read_excel(uploaded_file)
-        else:
-            df = pd.read_csv(uploaded_file)
-        return df
+        file_bytes = uploaded_file.read()
+        return read_file_bytes(file_bytes, uploaded_file.name)
     except Exception as e:
         st.error(f"Gagal membaca file: {e}")
         return pd.DataFrame()
 
 
-# ==========================================
-# FUNGSI EVALUASI TER-CACHE (FULL DATA TANPA SAMPLING)
-# ==========================================
 @st.cache_data
-def hitung_evaluasi_full(_X_scaled_tuple):
+def get_clean_data(df_raw: pd.DataFrame):
+    return preprocess_toefl_data(df_raw)
+
+
+def susun_kolom_tampil(
+    df: pd.DataFrame, kolom_identitas: list, kolom_fitur: list, extra_cols: list = None
+) -> list:
+    cols = []
+    for c in kolom_identitas:
+        if c in df.columns and c not in cols:
+            cols.append(c)
+    for c in ["Prodi", "Section 1", "Section 2", "Section 3", "Total"]:
+        if c in df.columns and c not in cols:
+            cols.append(c)
+    for c in kolom_fitur:
+        if c in df.columns and c not in cols:
+            cols.append(c)
+    if extra_cols:
+        for c in extra_cols:
+            if c in df.columns and c not in cols:
+                cols.append(c)
+    return cols
+
+
+def urutkan_label_berdasarkan_skor(
+    X_scaled: np.ndarray, labels: np.ndarray, k_val: int
+) -> np.ndarray:
+    mean_scores = {}
+    for c_idx in range(k_val):
+        mask = labels == c_idx
+        mean_scores[c_idx] = (
+            float(np.mean(X_scaled[mask])) if np.any(mask) else float("inf")
+        )
+
+    sorted_clusters = sorted(mean_scores.keys(), key=lambda c: mean_scores[c])
+    remap = {old_c: new_c for new_c, old_c in enumerate(sorted_clusters)}
+    return np.array([remap[lbl] for lbl in labels])
+
+
+@st.cache_data
+def hitung_evaluasi_full(
+    _X_scaled_tuple, optimal_k: int, k_min_range: int = 1, k_max_range: int = 7
+):
     X_scaled = np.array(_X_scaled_tuple)
 
-    # 1. Hitung Elbow (Inertia)
     inertia = []
-    K_range = list(range(1, 8))
+    K_range = list(range(k_min_range, k_max_range + 1))
     for k in K_range:
         km = KMeans(n_clusters=k, random_state=42, n_init=10)
         km.fit(X_scaled)
         inertia.append(km.inertia_)
 
-    # 2. Hitung Silhouette untuk K = 2, 3, 4 (Full Data)
-    perbandingan_k = [2, 3, 4]
+    k_prev = max(2, optimal_k - 1)
+    k_next = min(k_max_range, optimal_k + 1)
+    perbandingan_k = sorted(list(set([k_prev, optimal_k, k_next])))
+
     tabel_hasil_eval = []
     sil_scores_dict = {}
 
     for k_val in perbandingan_k:
         km_test = KMeans(n_clusters=k_val, random_state=42, n_init=10)
-        labels_test = km_test.fit_predict(X_scaled)
+        raw_labels = km_test.fit_predict(X_scaled)
+        labels_test = urutkan_label_berdasarkan_skor(X_scaled, raw_labels, k_val)
         score_test = silhouette_score(X_scaled, labels_test)
         vals_test = silhouette_samples(X_scaled, labels_test)
 
@@ -164,22 +190,28 @@ def hitung_evaluasi_full(_X_scaled_tuple):
             "vals": vals_test,
         }
 
+        if k_val == optimal_k:
+            ket = "Titik Optimal (Elbow)"
+        elif k_val < optimal_k:
+            ket = "Kandidat Pembanding (Sebelum Optimal)"
+        else:
+            ket = "Kandidat Pembanding (Sesudah Optimal)"
+
         tabel_hasil_eval.append({
             "Jumlah Klaster (K)": f"K = {k_val}",
             "Rata-Rata Silhouette Score": round(score_test, 4),
-            "Keterangan": (
-                "Titik Optimal Utama (Elbow)"
-                if k_val == 3
-                else "Kandidat Pembanding"
-            ),
+            "Keterangan": ket,
         })
 
-    return inertia, K_range, sil_scores_dict, pd.DataFrame(tabel_hasil_eval)
+    return (
+        inertia,
+        K_range,
+        perbandingan_k,
+        sil_scores_dict,
+        pd.DataFrame(tabel_hasil_eval),
+    )
 
 
-# ==========================================
-# FUNGSI AMAN PENCARIAN TITIK SIKU ELBOW
-# ==========================================
 def find_optimal_k(k_list, inertia_list):
     p1 = np.array([k_list[0], inertia_list[0]])
     p2 = np.array([k_list[-1], inertia_list[-1]])
@@ -200,9 +232,82 @@ def find_optimal_k(k_list, inertia_list):
     return k_list[np.argmax(distances)]
 
 
-# ==========================================
-# RENDER STACKED FOLDER TABS DI ATAS
-# ==========================================
+@st.cache_data
+def jalankan_clustering_cached(df_clean: pd.DataFrame, kolom_fitur: list):
+    df_out = df_clean.copy()
+    X = df_out[kolom_fitur]
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    pca = PCA(n_components=1)
+    df_out["PC1"] = pca.fit_transform(X_scaled)
+    explained_variance = pca.explained_variance_ratio_[0] * 100
+
+    inertia = []
+    K_range = list(range(1, 8))
+    for k in K_range:
+        km = KMeans(n_clusters=k, random_state=42, n_init=10)
+        km.fit(X_scaled)
+        inertia.append(km.inertia_)
+
+    optimal_k = find_optimal_k(K_range, inertia)
+
+    kmeans = KMeans(n_clusters=optimal_k, random_state=42, n_init=10)
+    raw_clusters = kmeans.fit_predict(X_scaled)
+
+    mean_scores = {
+        c_idx: (
+            float(np.mean(X_scaled[raw_clusters == c_idx]))
+            if np.any(raw_clusters == c_idx)
+            else float("inf")
+        )
+        for c_idx in range(optimal_k)
+    }
+    sorted_clusters = sorted(mean_scores.keys(), key=lambda c: mean_scores[c])
+    remap = {old_c: new_c for new_c, old_c in enumerate(sorted_clusters)}
+
+    df_out["Klaster"] = np.array([remap[lbl] for lbl in raw_clusters])
+    df_out["Tier_Rank"] = df_out["Klaster"] + 1
+    df_out["Level_Tier"] = df_out["Tier_Rank"].apply(lambda x: f"Tier {x}")
+
+    centers_scaled_sorted = kmeans.cluster_centers_[sorted_clusters]
+    centers_original = scaler.inverse_transform(centers_scaled_sorted)
+
+    centroid_rows = []
+    for idx_t in range(optimal_k):
+        t_label = f"Tier {idx_t + 1}"
+        jml_mhs = int((df_out["Level_Tier"] == t_label).sum())
+        row_data = {
+            "Tier": t_label,
+            "Jumlah Mahasiswa": jml_mhs,
+        }
+        for j, col_name in enumerate(kolom_fitur):
+            row_data[f"Centroid {col_name}"] = round(
+                float(centers_original[idx_t, j]), 2
+            )
+        for j, col_name in enumerate(kolom_fitur):
+            row_data[f"Z-{col_name}"] = round(
+                float(centers_scaled_sorted[idx_t, j]), 4
+            )
+        centroid_rows.append(row_data)
+
+    df_centroids = pd.DataFrame(centroid_rows)
+
+    return df_out, X_scaled, explained_variance, optimal_k, df_centroids
+
+
+def label_periode_data(df: pd.DataFrame) -> str:
+    if "Tahun_Tes" in df.columns:
+        vals = sorted([
+            str(v).strip()
+            for v in df["Tahun_Tes"].dropna().unique()
+            if str(v).strip()
+        ])
+        if vals:
+            return ", ".join(vals)
+    return "Dataset Terunggah"
+
+
 st.markdown('<div class="nav-folder-anchor"></div>', unsafe_allow_html=True)
 col_widths = [0.65, 1.25, 1.05, 1.15, 1.05, 0.65, 0.95, 0.9, 1.1]
 cols_nav = st.columns(col_widths)
@@ -219,9 +324,6 @@ for idx, page in enumerate(PAGES):
             st.session_state["active_tab"] = page["id"]
             st.rerun()
 
-# ==========================================
-# HALAMAN 0: SAMPUL JUDUL & ALUR PENELITIAN
-# ==========================================
 if st.session_state["active_tab"] == "home":
     st.markdown(
         """
@@ -272,7 +374,7 @@ if st.session_state["active_tab"] == "home":
                         <span style="font-weight: 800; font-size: 0.8rem;">→</span>
                     </div>
                     <p class="flow-step-name">Exploratory Data Analysis</p>
-                    <p class="flow-step-desc">Visualisasi distribusi skor, tren tahunan & prodi terlemah.</p>
+                    <p class="flow-step-desc">Visualisasi distribusi skor, ringkasan data & prodi terlemah.</p>
                 </div>
                 <div class="flow-card">
                     <div class="flow-card-top">
@@ -288,7 +390,7 @@ if st.session_state["active_tab"] == "home":
                         <span style="font-weight: 800; font-size: 0.8rem;">→</span>
                     </div>
                     <p class="flow-step-name">Clustering</p>
-                    <p class="flow-step-desc">Segmentasi Tier kemampuan mahasiswa.</p>
+                    <p class="flow-step-desc">Segmentasi Tier kemampuan mahasiswa sesuai dataset.</p>
                 </div>
                 <div class="flow-card" style="border: 2px dashed #10C35D;">
                     <div class="flow-card-top">
@@ -296,7 +398,7 @@ if st.session_state["active_tab"] == "home":
                         <span style="font-weight: 800; font-size: 0.72rem;">SELESAI</span>
                     </div>
                     <p class="flow-step-name">Interpretasi Hasil</p>
-                    <p class="flow-step-desc">Penjelasan mendalam karakteristik & subtes terlemah per tier.</p>
+                    <p class="flow-step-desc">Profil Tier, kelemahan subtes, prodi terlemah & rekomendasi UPA Bahasa.</p>
                 </div>
             </div>
         </div>
@@ -304,16 +406,13 @@ if st.session_state["active_tab"] == "home":
         unsafe_allow_html=True,
     )
 
-# ==========================================
-# HALAMAN 1: BUSINESS UNDERSTANDING
-# ==========================================
 elif st.session_state["active_tab"] == "business":
     st.markdown(
         """
         <div class="page-header-box">
             <span class="folder-tag">TAHAP 01 • PEMAHAMAN BISNIS & PENELITIAN</span>
             <h2 class="section-heading">Business Understanding</h2>
-            <p class="section-desc">Definisi latar belakang kebutuhan UPA Bahasa POLNES, rumusan tujuan analisis, serta ruang lingkup klasterisasi skor TOEFL mahasiswa jenjang D3 dan D4.</p>
+            <p class="section-desc">Definisi latar belakang kebutuhan UPA Bahasa POLNES, rumusan tujuan analisis, serta ruang lingkup klasterisasi skor TOEFL mahasiswa jenjang D3 dan D4 sesuai dataset yang diunggah.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -325,7 +424,7 @@ elif st.session_state["active_tab"] == "business":
             """
             <div class="paper-card">
                 <h4>Latar Belakang Masalah</h4>
-                <p>UPA Bahasa Politeknik Negeri Samarinda (POLNES) menyelenggarakan tes TOEFL sebagai standar evaluasi kemampuan bahasa Inggris mahasiswa tingkat akhir (D3 & D4). Rekapitulasi nilai mencakup rincian subtes maupun skor total komposit untuk memetakan:</p>
+                <p>UPA Bahasa Politeknik Negeri Samarinda (POLNES) menyelenggarakan tes TOEFL sebagai standar evaluasi kemampuan bahasa Inggris mahasiswa tingkat akhir (D3 & D4). Analisis ini memproses dataset yang diunggah mencakup rincian subtes maupun skor total komposit untuk memetakan:</p>
                 <ul>
                     <li>Kelompok tingkatan kemampuan (<i>tier</i>) mahasiswa secara objektif.</li>
                     <li>Subtes spesifik (<i>Listening, Structure, Reading</i>) serta skor total sebagai acuan evaluasi tiap Program Studi.</li>
@@ -350,16 +449,13 @@ elif st.session_state["active_tab"] == "business":
             unsafe_allow_html=True,
         )
 
-# ==========================================
-# HALAMAN 2: DATA ACQUISITION
-# ==========================================
 elif st.session_state["active_tab"] == "acquisition":
     st.markdown(
         """
         <div class="page-header-box">
             <span class="folder-tag">TAHAP 02 • AKUISISI & SUMBER DATA</span>
             <h2 class="section-heading">Data Acquisition</h2>
-            <p class="section-desc">Dokumentasi sumber perolehan data, kriteria sampel, tahapan penggabungan file historis, serta unggah dataset gabungan D3 & D4.</p>
+            <p class="section-desc">Dokumentasi sumber perolehan data, kriteria sampel, tahapan integrasi file, serta unggah dataset D3 & D4 secara langsung.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -373,8 +469,8 @@ elif st.session_state["active_tab"] == "acquisition":
                 <h4>1. Sumber & Otoritas Data</h4>
                 <ul>
                     <li><b>Instansi Penyedia:</b> Unit Penunjang Akademik (UPA) Bahasa Politeknik Negeri Samarinda (POLNES).</li>
-                    <li><b>Sifat Data:</b> Data sekunder historis hasil pelaksanaan tes TOEFL mahasiswa D3 dan D4.</li>
-                    <li><b>Rentang Periode:</b> Data multi-tahun yang dikonsolidasikan dari arsip lembar kerja tahun pelaksanaan tes.</li>
+                    <li><b>Sifat Data:</b> Data sekunder hasil pelaksanaan tes TOEFL mahasiswa D3 dan D4.</li>
+                    <li><b>Periode Analisis:</b> Mengikuti isi dataset yang diunggah ke sistem.</li>
                 </ul>
             </div>
             """,
@@ -387,8 +483,8 @@ elif st.session_state["active_tab"] == "acquisition":
             <div class="paper-card-accent">
                 <h4>2. Proses Integrasi & Kriteria Data</h4>
                 <ul>
-                    <li><b>Konsolidasi Multi-Sheet:</b> File rekapitulasi digabungkan menjadi satu <i>Master Dataset</i> terstruktur.</li>
-                    <li><b>Pelacakan Asal Data (Audit Trail):</b> Setiap baris data mencatat atribut <code>Tahun_Tes</code>, <code>Sumber_File</code>, dan <code>Sheet</code> untuk validitas penelusuran.</li>
+                    <li><b>Pemrosesan Langsung File Unggahan:</b> Seluruh baris pada file yang diunggah diproses apa adanya tanpa filter tahun baku.</li>
+                    <li><b>Pelacakan Asal Data (Audit Trail):</b> Jika tersedia pada file, atribut <code>Tahun_Tes</code>, <code>Sumber_File</code>, dan <code>Sheet</code> tetap dapat ditelusuri.</li>
                     <li><b>Format File Didukung:</b> Microsoft Excel (<code>.xlsx</code>, <code>.xls</code>) dan Comma-Separated Values (<code>.csv</code>).</li>
                 </ul>
             </div>
@@ -396,9 +492,9 @@ elif st.session_state["active_tab"] == "acquisition":
             unsafe_allow_html=True,
         )
 
-    st.subheader("Unggah Master Dataset TOEFL (D3 & D4)")
+    st.subheader("Unggah Dataset TOEFL (D3 & D4)")
     uploaded_file = st.file_uploader(
-        "Pilih file dataset gabungan (.xlsx, .xls, atau .csv)",
+        "Pilih file dataset (.xlsx, .xls, atau .csv)",
         type=["xlsx", "xls", "csv"],
     )
 
@@ -419,9 +515,6 @@ elif st.session_state["active_tab"] == "acquisition":
             " jika ingin mengganti file."
         )
 
-# ==========================================
-# HALAMAN 3: DATA UNDERSTANDING
-# ==========================================
 elif st.session_state["active_tab"] == "understanding":
     st.markdown(
         """
@@ -449,17 +542,7 @@ elif st.session_state["active_tab"] == "understanding":
                 "Total Program Studi",
                 f"{df_raw['Prodi'].nunique() if 'Prodi' in df_raw.columns else '-'} Prodi",
             )
-
-            if "Tahun_Tes" in df_raw.columns:
-                tahun_unik = sorted(df_raw["Tahun_Tes"].dropna().unique())
-                if len(tahun_unik) > 0:
-                    tahun_str = f"{int(min(tahun_unik))} - {int(max(tahun_unik))}"
-                else:
-                    tahun_str = "-"
-            else:
-                tahun_str = "-"
-
-            c4.metric("Cakupan Tahun Tes", tahun_str)
+            c4.metric("Cakupan Data", label_periode_data(df_raw))
 
             st.markdown("<br>", unsafe_allow_html=True)
 
@@ -470,13 +553,12 @@ elif st.session_state["active_tab"] == "understanding":
                     <div class="paper-card">
                         <h4>Kamus Atribut Dataset (Data Dictionary)</h4>
                         <ul>
-                            <li><b>No, Nama, NIM:</b> Atribut identitas mahasiswa peserta tes (non-fitur pemodelan).</li>
+                            <li><b>No, Nama, NIM:</b> Atribut identitas mahasiswa peserta tes.</li>
                             <li><b>Prodi:</b> Program Studi asal mahasiswa jenjang D3 & D4 di POLNES.</li>
                             <li><b>Section 1:</b> Skor subtes <i>Listening Comprehension</i>.</li>
                             <li><b>Section 2:</b> Skor subtes <i>Structure & Written Expression</i>.</li>
                             <li><b>Section 3:</b> Skor subtes <i>Reading Comprehension</i>.</li>
-                            <li><b>Total:</b> Skor akhir komposit TOEFL (ikut dilibatkan dalam fitur analisis pemodelan).</li>
-                            <li><b>Tahun_Tes, Sumber_File, Sheet:</b> Metadata waktu pelaksanaan dan asal lembar kerja data.</li>
+                            <li><b>Total:</b> Skor akhir komposit TOEFL yang dilibatkan dalam pemodelan.</li>
                         </ul>
                     </div>
                     """,
@@ -488,7 +570,7 @@ elif st.session_state["active_tab"] == "understanding":
                     """
                     <div class="paper-card-accent">
                         <h4>Ringkasan Kualitas & Tipe Kolom</h4>
-                        <p style="margin-bottom: 0;">Tabel berikut menunjukkan tipe data terdeteksi dan jumlah nilai kosong (<i>missing values</i>) pada data mentah:</p>
+                        <p style="margin-bottom: 0;">Tabel berikut menunjukkan tipe data terdeteksi dan jumlah nilai kosong (<i>missing values</i>) pada data mentah yang diunggah:</p>
                     </div>
                     """,
                     unsafe_allow_html=True,
@@ -506,9 +588,6 @@ elif st.session_state["active_tab"] == "understanding":
             st.subheader("Pratinjau Data Mentah (Raw Dataset Preview)")
             st.dataframe(df_raw, use_container_width=True)
 
-# ==========================================
-# HALAMAN 4: DATA PREPARATION
-# ==========================================
 elif st.session_state["active_tab"] == "preparation":
     st.markdown(
         """
@@ -528,10 +607,11 @@ elif st.session_state["active_tab"] == "preparation":
     else:
         df_raw = load_toefl_data(st.session_state["uploaded_file_cache"])
         if not df_raw.empty:
-            df, df_clean, kolom_fitur, kolom_identitas = preprocess_toefl_data(df_raw)
+            df, df_clean, kolom_fitur, kolom_identitas = get_clean_data(df_raw)
             total_data_awal = len(df)
             total_data_bersih = len(df_clean)
             data_dihapus = total_data_awal - total_data_bersih
+            cols_tampil = susun_kolom_tampil(df_clean, kolom_identitas, kolom_fitur)
 
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Total Data Mentah", f"{total_data_awal} Baris")
@@ -563,8 +643,7 @@ elif st.session_state["active_tab"] == "preparation":
                     <div class="paper-card-accent">
                         <h4>Pemisahan Atribut Identitas & Fitur</h4>
                         <ul>
-                            <li><b>Atribut Identitas (Non-Model):</b> <code>No</code>, <code>NIM</code>, <code>Nama</code>, <code>Prodi</code>, dan <code>Tahun_Tes</code> dipertahankan sebagai pelabelan.</li>
-                            <li><b>Pengecualian Metadata:</b> Kolom <code>Sumber_File</code> dan <code>Sheet</code> dibersihkan dari tabel bersih.</li>
+                            <li><b>Atribut Identitas:</b> <code>NIM</code>, <code>Nama</code>, dan <code>Prodi</code> dipertahankan untuk pelabelan dan tindak lanjut.</li>
                             <li><b>Variabel Fitur Klasterisasi:</b> Melibatkan <b>Section 1</b>, <b>Section 2</b>, <b>Section 3</b>, dan <b>Total</b>.</li>
                         </ul>
                     </div>
@@ -586,8 +665,8 @@ elif st.session_state["active_tab"] == "preparation":
                     st.dataframe(df_dropped, use_container_width=True)
                 else:
                     st.success(
-                        "Tidak ada baris data yang dihapus. Seluruh data mentah sudah"
-                        " lengkap dan valid!"
+                        "Tidak ada baris data yang dihapus. Seluruh data mentah"
+                        " sudah lengkap dan valid!"
                     )
 
             st.subheader("Statistik Deskriptif Data Bersih")
@@ -596,20 +675,15 @@ elif st.session_state["active_tab"] == "preparation":
             )
 
             st.subheader("Dataset Bersih Siap Eksplorasi & Pemodelan")
-            st.dataframe(
-                df_clean[kolom_identitas + kolom_fitur], use_container_width=True
-            )
+            st.dataframe(df_clean[cols_tampil], use_container_width=True)
 
-# ==========================================
-# HALAMAN 5: EXPLORATORY DATA ANALYSIS (EDA)
-# ==========================================
 elif st.session_state["active_tab"] == "eda":
     st.markdown(
         """
         <div class="page-header-box">
             <span class="folder-tag">TAHAP 05 • EKSPLORASI VISUAL & POLA CAPAIAN</span>
             <h2 class="section-heading">Exploratory Data Analysis (EDA)</h2>
-            <p class="section-desc">Visualisasi distribusi skor subtes dan total, pemetaan program studi dengan capaian rata-rata terendah, serta tren lintas tahun.</p>
+            <p class="section-desc">Visualisasi distribusi skor subtes dan total, pemetaan program studi dengan capaian rata-rata terendah, serta ringkasan rata-rata skor sesuai dataset yang diunggah.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -622,13 +696,19 @@ elif st.session_state["active_tab"] == "eda":
     else:
         df_raw = load_toefl_data(st.session_state["uploaded_file_cache"])
         if not df_raw.empty:
-            _, df_clean, kolom_fitur, kolom_identitas = preprocess_toefl_data(df_raw)
+            _, df_clean, _, _ = get_clean_data(df_raw)
+            periode_label = label_periode_data(df_raw)
+            hover_cols = [
+                c for c in ["NIM", "Nama", "Prodi"] if c in df_clean.columns
+            ]
 
             st.subheader("Visualisasi Distribusi Skor Subtes & Total")
             col_box1, col_box2 = st.columns(2)
 
             fitur_subtes = [
-                c for c in ["Section 1", "Section 2", "Section 3"] if c in df_clean.columns
+                c
+                for c in ["Section 1", "Section 2", "Section 3"]
+                if c in df_clean.columns
             ]
             fitur_total = [c for c in ["Total"] if c in df_clean.columns]
 
@@ -639,7 +719,7 @@ elif st.session_state["active_tab"] == "eda":
                         df_clean,
                         y=fitur_subtes,
                         points="outliers",
-                        hover_data=kolom_identitas,
+                        hover_data=hover_cols,
                         color_discrete_sequence=["#10C35D", "#3A86FF", "#FF8A4C"],
                         labels={"value": "Skor Subtes", "variable": "Subtes TOEFL"},
                     )
@@ -647,8 +727,16 @@ elif st.session_state["active_tab"] == "eda":
                         paper_bgcolor="#FFFFFF",
                         plot_bgcolor="#F8FAFC",
                         font=dict(color="#0A3D2E"),
-                        xaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                        yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
+                        xaxis=dict(
+                            color="#0A3D2E",
+                            tickfont=dict(color="#0A3D2E"),
+                            title_font=dict(color="#0A3D2E"),
+                        ),
+                        yaxis=dict(
+                            color="#0A3D2E",
+                            tickfont=dict(color="#0A3D2E"),
+                            title_font=dict(color="#0A3D2E"),
+                        ),
                         height=380,
                     )
                     st.plotly_chart(fig_box_sub, use_container_width=True)
@@ -660,7 +748,7 @@ elif st.session_state["active_tab"] == "eda":
                         df_clean,
                         y=fitur_total,
                         points="outliers",
-                        hover_data=kolom_identitas,
+                        hover_data=hover_cols,
                         color_discrete_sequence=["#B197FC"],
                         labels={"value": "Skor Total", "variable": "Komposit"},
                     )
@@ -668,75 +756,80 @@ elif st.session_state["active_tab"] == "eda":
                         paper_bgcolor="#FFFFFF",
                         plot_bgcolor="#F8FAFC",
                         font=dict(color="#0A3D2E"),
-                        xaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                        yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
+                        xaxis=dict(
+                            color="#0A3D2E",
+                            tickfont=dict(color="#0A3D2E"),
+                            title_font=dict(color="#0A3D2E"),
+                        ),
+                        yaxis=dict(
+                            color="#0A3D2E",
+                            tickfont=dict(color="#0A3D2E"),
+                            title_font=dict(color="#0A3D2E"),
+                        ),
                         height=380,
                     )
                     st.plotly_chart(fig_box_tot, use_container_width=True)
 
             st.markdown("---")
-            st.subheader(
-                "Analisis Program Studi dengan Skor Rata-Rata Terendah per Tahun Tes"
-            )
+            st.subheader("Analisis Program Studi dengan Skor Rata-Rata Terendah")
             st.markdown(
                 "Memetakan program studi dengan capaian rata-rata paling rendah pada"
-                " masing-masing subtes TOEFL di setiap tahun pelaksanaan ujian."
+                " masing-masing subtes TOEFL pada dataset yang diunggah."
             )
 
-            if "Tahun_Tes" in df_clean.columns and "Prodi" in df_clean.columns:
-                daftar_tahun = sorted(
-                    df_clean["Tahun_Tes"].dropna().astype(str).unique()
+            if "Prodi" in df_clean.columns:
+                df_prodi_ringkas = (
+                    df_clean.groupby("Prodi")
+                    .agg(
+                        Rata_Section1=("Section 1", "mean"),
+                        Rata_Section2=("Section 2", "mean"),
+                        Rata_Section3=("Section 3", "mean"),
+                    )
+                    .reset_index()
                 )
-                ringkasan_tahunan = []
-                data_chart_lemah = []
 
-                for thn in daftar_tahun:
-                    df_thn = df_clean[df_clean["Tahun_Tes"].astype(str) == thn]
-                    if not df_thn.empty:
-                        df_prodi_thn = (
-                            df_thn.groupby("Prodi")
-                            .agg(
-                                Rata_Section1=("Section 1", "mean"),
-                                Rata_Section2=("Section 2", "mean"),
-                                Rata_Section3=("Section 3", "mean"),
-                            )
-                            .reset_index()
-                        )
+                s1_w = df_prodi_ringkas.loc[
+                    df_prodi_ringkas["Rata_Section1"].idxmin()
+                ]
+                s2_w = df_prodi_ringkas.loc[
+                    df_prodi_ringkas["Rata_Section2"].idxmin()
+                ]
+                s3_w = df_prodi_ringkas.loc[
+                    df_prodi_ringkas["Rata_Section3"].idxmin()
+                ]
 
-                        s1_w = df_prodi_thn.loc[df_prodi_thn["Rata_Section1"].idxmin()]
-                        s2_w = df_prodi_thn.loc[df_prodi_thn["Rata_Section2"].idxmin()]
-                        s3_w = df_prodi_thn.loc[df_prodi_thn["Rata_Section3"].idxmin()]
+                ringkasan_prodi = [{
+                    "Cakupan Data": periode_label,
+                    "Section 1 Terlemah": (
+                        f"{s1_w['Prodi']} ({s1_w['Rata_Section1']:.1f})"
+                    ),
+                    "Section 2 Terlemah": (
+                        f"{s2_w['Prodi']} ({s2_w['Rata_Section2']:.1f})"
+                    ),
+                    "Section 3 Terlemah": (
+                        f"{s3_w['Prodi']} ({s3_w['Rata_Section3']:.1f})"
+                    ),
+                }]
 
-                        ringkasan_tahunan.append({
-                            "Tahun Tes": thn,
-                            "Section 1 Terlemah": (
-                                f"{s1_w['Prodi']} ({s1_w['Rata_Section1']:.1f})"
-                            ),
-                            "Section 2 Terlemah": (
-                                f"{s2_w['Prodi']} ({s2_w['Rata_Section2']:.1f})"
-                            ),
-                            "Section 3 Terlemah": (
-                                f"{s3_w['Prodi']} ({s3_w['Rata_Section3']:.1f})"
-                            ),
-                        })
-
-                        for sec_name, row_w, col_rata in [
-                            ("Section 1", s1_w, "Rata_Section1"),
-                            ("Section 2", s2_w, "Rata_Section2"),
-                            ("Section 3", s3_w, "Rata_Section3"),
-                        ]:
-                            data_chart_lemah.append({
-                                "Tahun_Tes": thn,
-                                "Section": sec_name,
-                                "Label_Prodi": f"{row_w['Prodi']} ({row_w[col_rata]:.1f})",
-                                "Skor": row_w[col_rata],
-                            })
+                data_chart_lemah = [
+                    {
+                        "Cakupan": periode_label,
+                        "Section": sec_name,
+                        "Label_Prodi": f"{row_w['Prodi']} ({row_w[col_rata]:.1f})",
+                        "Skor": row_w[col_rata],
+                    }
+                    for sec_name, row_w, col_rata in [
+                        ("Section 1", s1_w, "Rata_Section1"),
+                        ("Section 2", s2_w, "Rata_Section2"),
+                        ("Section 3", s3_w, "Rata_Section3"),
+                    ]
+                ]
 
                 df_vis_lemah = pd.DataFrame(data_chart_lemah)
                 fig_hbar = px.bar(
                     df_vis_lemah,
                     x="Skor",
-                    y="Tahun_Tes",
+                    y="Cakupan",
                     color="Section",
                     barmode="group",
                     orientation="h",
@@ -748,18 +841,28 @@ elif st.session_state["active_tab"] == "eda":
                     },
                     labels={
                         "Skor": "Skor Rata-Rata Terendah",
-                        "Tahun_Tes": "Tahun Tes",
+                        "Cakupan": "Cakupan Dataset",
                         "Section": "Subtes Section",
                     },
-                    height=480,
+                    height=340,
                     category_orders={
                         "Section": ["Section 1", "Section 2", "Section 3"]
                     },
                 )
-                fig_hbar.update_traces(textposition="auto", textfont_size=10)
+                fig_hbar.update_traces(textposition="auto", textfont_size=11)
                 fig_hbar.update_layout(
-                    yaxis=dict(type="category", color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                    xaxis=dict(range=[0, 62], color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
+                    yaxis=dict(
+                        type="category",
+                        color="#0A3D2E",
+                        tickfont=dict(color="#0A3D2E"),
+                        title_font=dict(color="#0A3D2E"),
+                    ),
+                    xaxis=dict(
+                        range=[0, 62],
+                        color="#0A3D2E",
+                        tickfont=dict(color="#0A3D2E"),
+                        title_font=dict(color="#0A3D2E"),
+                    ),
                     paper_bgcolor="#FFFFFF",
                     plot_bgcolor="#F8FAFC",
                     font=dict(color="#0A3D2E"),
@@ -768,84 +871,108 @@ elif st.session_state["active_tab"] == "eda":
 
                 with st.expander("Lihat Tabel Rekapitulasi Detail Prodi Terlemah"):
                     st.dataframe(
-                        pd.DataFrame(ringkasan_tahunan),
+                        pd.DataFrame(ringkasan_prodi),
                         use_container_width=True,
                         hide_index=True,
                     )
 
             st.markdown("---")
-            st.subheader("Tren Rata-Rata Skor Lintas Tahun Tes")
+            st.subheader("Ringkasan Rata-Rata Skor Dataset")
             col_tr1, col_tr2 = st.columns(2)
 
-            df_trend = (
-                df_clean.groupby("Tahun_Tes")
-                .agg(
-                    Section_1=("Section 1", "mean"),
-                    Section_2=("Section 2", "mean"),
-                    Section_3=("Section 3", "mean"),
-                    Total_Skor=("Total", "mean") if "Total" in df_clean.columns else None,
-                )
-                .reset_index()
-            )
-
             with col_tr1:
-                st.markdown("**Tren Rata-Rata Subtes (Section 1 - 3)**")
-                fig_trend_sub = px.line(
-                    df_trend,
-                    x="Tahun_Tes",
-                    y=["Section_1", "Section_2", "Section_3"],
-                    markers=True,
-                    color_discrete_sequence=["#10C35D", "#3A86FF", "#FF8A4C"],
-                    labels={
-                        "value": "Rata-Rata Skor Subtes",
-                        "Tahun_Tes": "Tahun Tes",
-                        "variable": "Subtes",
+                st.markdown("**Rata-Rata Skor Subtes (Section 1 - 3)**")
+                df_rata_sub = pd.DataFrame({
+                    "Subtes": ["Section 1", "Section 2", "Section 3"],
+                    "Rata-Rata": [
+                        df_clean["Section 1"].mean(),
+                        df_clean["Section 2"].mean(),
+                        df_clean["Section 3"].mean(),
+                    ],
+                })
+                fig_rata_sub = px.bar(
+                    df_rata_sub,
+                    x="Subtes",
+                    y="Rata-Rata",
+                    text="Rata-Rata",
+                    color="Subtes",
+                    color_discrete_map={
+                        "Section 1": "#10C35D",
+                        "Section 2": "#3A86FF",
+                        "Section 3": "#FF8A4C",
                     },
-                    height=380,
+                    labels={"Rata-Rata": "Rata-Rata Skor Subtes"},
+                    height=360,
                 )
-                fig_trend_sub.update_layout(
-                    xaxis=dict(type="category", color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                    yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
+                fig_rata_sub.update_traces(
+                    texttemplate="%{text:.1f}",
+                    textposition="outside",
+                    cliponaxis=False,
+                )
+                fig_rata_sub.update_layout(
+                    xaxis=dict(
+                        color="#0A3D2E",
+                        tickfont=dict(color="#0A3D2E"),
+                        title_font=dict(color="#0A3D2E"),
+                    ),
+                    yaxis=dict(
+                        color="#0A3D2E",
+                        tickfont=dict(color="#0A3D2E"),
+                        title_font=dict(color="#0A3D2E"),
+                    ),
                     paper_bgcolor="#FFFFFF",
                     plot_bgcolor="#F8FAFC",
                     font=dict(color="#0A3D2E"),
+                    showlegend=False,
                 )
-                st.plotly_chart(fig_trend_sub, use_container_width=True)
+                st.plotly_chart(fig_rata_sub, use_container_width=True)
 
             with col_tr2:
-                st.markdown("**Tren Rata-Rata Skor Total**")
-                if "Total_Skor" in df_trend.columns:
-                    fig_trend_tot = px.line(
-                        df_trend,
-                        x="Tahun_Tes",
-                        y=["Total_Skor"],
-                        markers=True,
+                st.markdown("**Rata-Rata Skor Total Komposit**")
+                if "Total" in df_clean.columns:
+                    rata_tot = df_clean["Total"].mean()
+                    df_rata_tot = pd.DataFrame({
+                        "Periode": [periode_label],
+                        "Rata-Rata Skor Total": [rata_tot],
+                    })
+                    fig_rata_tot = px.bar(
+                        df_rata_tot,
+                        x="Periode",
+                        y="Rata-Rata Skor Total",
+                        text="Rata-Rata Skor Total",
                         color_discrete_sequence=["#B197FC"],
-                        labels={
-                            "value": "Rata-Rata Skor Total",
-                            "Tahun_Tes": "Tahun Tes",
-                        },
-                        height=380,
+                        height=360,
                     )
-                    fig_trend_tot.update_layout(
-                        xaxis=dict(type="category", color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                        yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
+                    fig_rata_tot.update_traces(
+                        texttemplate="%{text:.1f}",
+                        textposition="outside",
+                        cliponaxis=False,
+                    )
+                    fig_rata_tot.update_layout(
+                        xaxis=dict(
+                            type="category",
+                            color="#0A3D2E",
+                            tickfont=dict(color="#0A3D2E"),
+                            title_font=dict(color="#0A3D2E"),
+                        ),
+                        yaxis=dict(
+                            color="#0A3D2E",
+                            tickfont=dict(color="#0A3D2E"),
+                            title_font=dict(color="#0A3D2E"),
+                        ),
                         paper_bgcolor="#FFFFFF",
                         plot_bgcolor="#F8FAFC",
                         font=dict(color="#0A3D2E"),
                     )
-                    st.plotly_chart(fig_trend_tot, use_container_width=True)
+                    st.plotly_chart(fig_rata_tot, use_container_width=True)
 
-# ==========================================
-# HALAMAN 6: EVALUASI MODEL
-# ==========================================
 elif st.session_state["active_tab"] == "evaluasi":
     st.markdown(
         """
         <div class="page-header-box">
             <span class="folder-tag">TAHAP 06 • VALIDASI & PENENTUAN K OPTIMAL</span>
             <h2 class="section-heading">Evaluasi Model (Metode Elbow & Silhouette Plot)</h2>
-            <p class="section-desc">Pengujian titik siku elbow serta perbandingan Silhouette Score untuk kandidat nilai K.</p>
+            <p class="section-desc">Pengujian titik siku elbow serta perbandingan Silhouette Score untuk kandidat nilai K sebelum dan sesudah titik optimal pada dataset yang diunggah.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -858,30 +985,37 @@ elif st.session_state["active_tab"] == "evaluasi":
     else:
         df_raw = load_toefl_data(st.session_state["uploaded_file_cache"])
         if not df_raw.empty:
-            _, df_clean, kolom_fitur, _ = preprocess_toefl_data(df_raw)
-
-            X = df_clean[kolom_fitur]
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(X)
-
-            pca = PCA(n_components=1)
-            df_clean["PC1"] = pca.fit_transform(X_scaled)
-            explained_variance = pca.explained_variance_ratio_[0] * 100
+            _, df_clean, kolom_fitur, _ = get_clean_data(df_raw)
+            df_clustered, X_scaled, explained_variance, optimal_k, _ = (
+                jalankan_clustering_cached(df_clean, kolom_fitur)
+            )
 
             with st.spinner("Memuat perhitungan evaluasi model..."):
-                inertia, K_range, sil_scores_dict, df_eval_summary = hitung_evaluasi_full(
-                    tuple(map(tuple, X_scaled))
+                (
+                    inertia,
+                    K_range,
+                    perbandingan_k,
+                    sil_scores_dict,
+                    df_eval_summary,
+                ) = hitung_evaluasi_full(
+                    tuple(map(tuple, X_scaled)),
+                    optimal_k,
+                    k_min_range=1,
+                    k_max_range=7,
                 )
 
-            optimal_k = 3
-            perbandingan_k = [2, 3, 4]
+            k_min_cand = min(perbandingan_k)
+            k_max_cand = max(perbandingan_k)
+            k_label_str = ", ".join(str(k) for k in perbandingan_k)
 
             m1, m2, m3 = st.columns(3)
             m1.metric(
                 "Titik Siku Optimal (Elbow)",
-                f"K = {optimal_k} (Kandidat: 2, 3, 4)",
+                f"K = {optimal_k} (Kandidat: {k_label_str})",
             )
-            m2.metric("Explained Variance (PCA - PC1)", f"{explained_variance:.2f}%")
+            m2.metric(
+                "Explained Variance (PCA - PC1)", f"{explained_variance:.2f}%"
+            )
             m3.metric(
                 "Silhouette Score (K terpilih)",
                 f"{sil_scores_dict[optimal_k]['score']:.2f}",
@@ -889,11 +1023,17 @@ elif st.session_state["active_tab"] == "evaluasi":
 
             st.markdown("<br>", unsafe_allow_html=True)
 
-            st.subheader("Tabel Perbandingan Rata-Rata Silhouette Score (K = 2, 3, 4)")
-            st.markdown(
-                "Sesuai prosedur analisis, pengujian dilakukan pada titik optimal hasil Elbow serta nilai sebelum dan sesudahnya untuk mencari kualitas klaster terbaik:"
+            st.subheader(
+                f"Tabel Perbandingan Rata-Rata Silhouette Score (K = {k_label_str})"
             )
-            st.dataframe(df_eval_summary, use_container_width=True, hide_index=True)
+            st.markdown(
+                "Sesuai prosedur analisis, pengujian dilakukan pada titik"
+                " optimal hasil Elbow serta nilai sebelum dan sesudahnya untuk"
+                " mencari kualitas klaster terbaik:"
+            )
+            st.dataframe(
+                df_eval_summary, use_container_width=True, hide_index=True
+            )
 
             st.markdown("<br>", unsafe_allow_html=True)
 
@@ -904,25 +1044,55 @@ elif st.session_state["active_tab"] == "evaluasi":
                     x=K_range,
                     y=inertia,
                     markers=True,
-                    labels={"x": "Jumlah Klaster (K)", "y": "Nilai Inertia (WCSS)"},
+                    labels={
+                        "x": "Jumlah Klaster (K)",
+                        "y": "Nilai Inertia (WCSS)",
+                    },
                 )
                 fig_elbow.update_traces(
                     line=dict(color="#10C35D", width=3),
                     marker=dict(size=9, color="#0A3D2E"),
                 )
-                fig_elbow.add_vline(
-                    x=optimal_k,
+
+                fig_elbow.add_vrect(
+                    x0=k_min_cand - 0.2,
+                    x1=k_max_cand + 0.2,
+                    fillcolor="rgba(255, 138, 76, 0.14)",
+                    line_width=2,
                     line_dash="dash",
                     line_color="#FF8A4C",
-                    line_width=2.5,
-                    annotation_text=f"Titik Siku Elbow (K = {optimal_k})",
+                    annotation_text=(
+                        f"Area Kandidat K ({k_min_cand} - {k_max_cand})"
+                    ),
+                    annotation_position="top left",
+                    annotation_font=dict(color="#D9531E", size=11),
                 )
+
+                fig_elbow.add_vline(
+                    x=optimal_k,
+                    line_dash="dot",
+                    line_color="#0A3D2E",
+                    line_width=2,
+                    annotation_text=f"Optimal (K = {optimal_k})",
+                    annotation_position="bottom right",
+                    annotation_font=dict(color="#0A3D2E", size=11),
+                )
+
                 fig_elbow.update_layout(
                     paper_bgcolor="#FFFFFF",
                     plot_bgcolor="#F8FAFC",
                     font=dict(color="#0A3D2E"),
-                    xaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                    yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
+                    xaxis=dict(
+                        dtick=1,
+                        color="#0A3D2E",
+                        tickfont=dict(color="#0A3D2E"),
+                        title_font=dict(color="#0A3D2E"),
+                    ),
+                    yaxis=dict(
+                        color="#0A3D2E",
+                        tickfont=dict(color="#0A3D2E"),
+                        title_font=dict(color="#0A3D2E"),
+                    ),
                 )
                 st.plotly_chart(fig_elbow, use_container_width=True)
 
@@ -934,7 +1104,8 @@ elif st.session_state["active_tab"] == "evaluasi":
                         <h4>Catatan Analisis:</h4>
                         <ul>
                             <li><b>Metode Elbow:</b> Titik siku optimal tercatat pada <b>K = {optimal_k}</b>.</li>
-                            <li><b>Silhouette Analysis:</b> Digunakan untuk menguji seberapa baik tingkat pemisahan antar klaster pada kandidat K = 2, 3, dan 4 di sebelah bawah.</li>
+                            <li><b>Area Kotak Kandidat (K = {k_min_cand} s.d. {k_max_cand}):</b> Mengambil nilai sebelum (<i>K = {k_min_cand}</i>) dan sesudah (<i>K = {k_max_cand}</i>) titik siku optimal sebagai kandidat pembanding.</li>
+                            <li><b>Silhouette Analysis:</b> Digunakan untuk menguji tingkat pemisahan antar klaster pada kandidat <b>K = {k_label_str}</b> di bagian bawah.</li>
                         </ul>
                     </div>
                     """,
@@ -942,13 +1113,16 @@ elif st.session_state["active_tab"] == "evaluasi":
                 )
 
             st.markdown("<br>", unsafe_allow_html=True)
-            st.subheader("Perbandingan Silhouette Plot untuk Kandidat Nilai K (K = 2, 3, 4)")
+            st.subheader(
+                f"Perbandingan Silhouette Plot untuk Kandidat Nilai K (K = {k_label_str})"
+            )
             st.markdown(
-                "Berikut adalah sebaran Silhouette Plot secara berdampingan untuk mengevaluasi kualitas pemisahan klaster pada $K = 2$, $K = 3$, dan $K = 4$:"
+                "Berikut adalah sebaran Silhouette Plot secara berdampingan untuk"
+                " mengevaluasi kualitas pemisahan klaster pada rentang kandidat"
+                f" **K = {k_label_str}**:"
             )
 
-            col_s1, col_s2, col_s3 = st.columns(3)
-            cols_list = [col_s1, col_s2, col_s3]
+            cols_list = st.columns(len(perbandingan_k))
 
             for idx, k_val in enumerate(perbandingan_k):
                 cluster_labels = sil_scores_dict[k_val]["labels"]
@@ -957,7 +1131,13 @@ elif st.session_state["active_tab"] == "evaluasi":
 
                 fig, ax = plt.subplots(figsize=(5, 3.5))
                 y_lower = 10
-                colors = ["#3B82F6", "#F97316", "#10C35D", "#B197FC", "#FF8787"]
+                colors = [
+                    "#3B82F6",
+                    "#F97316",
+                    "#10C35D",
+                    "#B197FC",
+                    "#FF8787",
+                ]
 
                 for i in range(k_val):
                     ith_cluster_silhouette_values = silhouette_vals[
@@ -976,7 +1156,12 @@ elif st.session_state["active_tab"] == "evaluasi":
                         edgecolor=color,
                         alpha=0.7,
                     )
-                    ax.text(-0.05, y_lower + 0.5 * size_cluster_i, f"C{i+1}", fontsize=8)
+                    ax.text(
+                        -0.05,
+                        y_lower + 0.5 * size_cluster_i,
+                        f"C{i+1}",
+                        fontsize=8,
+                    )
                     y_lower = y_upper + 10
 
                 ax.axvline(
@@ -988,7 +1173,9 @@ elif st.session_state["active_tab"] == "evaluasi":
                 ax.set_xlabel("Silhouette Coefficient", fontsize=9)
                 ax.set_ylabel("Cluster Label", fontsize=9)
                 ax.set_title(
-                    f"Silhouette Plot untuk K = {k_val}", fontsize=10, fontweight="bold"
+                    f"Silhouette Plot untuk K = {k_val}",
+                    fontsize=10,
+                    fontweight="bold",
                 )
                 ax.legend(loc="upper right", fontsize=8)
                 ax.set_facecolor("#F8FAFC")
@@ -1003,16 +1190,13 @@ elif st.session_state["active_tab"] == "evaluasi":
                 <div class="paper-card">
                     <h4>Kesimpulan Evaluasi Model:</h4>
                     <ul>
-                        <li><b>Analisis Kandidat K:</b> Berdasarkan pengujian pada rentang <b>K = 2, 3, dan 4</b>, nilai <b>K = {optimal_k}</b> dipilih karena merupakan titik optimal metode Elbow sekaligus memberikan keseimbangan sebaran anggota tier yang paling optimal tanpa overlap negatif yang berlebihan.</li>
+                        <li><b>Analisis Kandidat K:</b> Berdasarkan pengujian pada area kandidat <b>K = {k_label_str}</b>, nilai <b>K = {optimal_k}</b> dievaluasi untuk melihat keseimbangan sebaran anggota tier dan pemisahan klaster pada dataset yang diunggah.</li>
                     </ul>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-# ==========================================
-# HALAMAN 7: CLUSTERING (DENGAN FILTER TIER 1, 2, 3)
-# ==========================================
 elif st.session_state["active_tab"] == "clustering":
     st.markdown(
         """
@@ -1032,42 +1216,23 @@ elif st.session_state["active_tab"] == "clustering":
     else:
         df_raw = load_toefl_data(st.session_state["uploaded_file_cache"])
         if not df_raw.empty:
-            _, df_clean, kolom_fitur, kolom_identitas = preprocess_toefl_data(df_raw)
-
-            X = df_clean[kolom_fitur]
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(X)
-
-            pca = PCA(n_components=1)
-            df_clean["PC1"] = pca.fit_transform(X_scaled)
-
-            inertia = []
-            K_range = list(range(1, 8))
-            for k in K_range:
-                km = KMeans(n_clusters=k, random_state=42, n_init=10)
-                km.fit(X_scaled)
-                inertia.append(km.inertia_)
-
-            optimal_k = find_optimal_k(K_range, inertia)
-
-            kmeans = KMeans(n_clusters=optimal_k, random_state=42, n_init=10)
-            df_clean["Klaster"] = kmeans.fit_predict(df_clean[["PC1"]])
-
-            cluster_means = df_clean.groupby("Klaster")["PC1"].mean().sort_values()
-            rank_map = {
-                old_cluster: i + 1 for i, old_cluster in enumerate(cluster_means.index)
-            }
-            df_clean["Tier_Rank"] = df_clean["Klaster"].map(rank_map)
-            df_clean["Level_Tier"] = df_clean["Tier_Rank"].apply(
-                lambda x: f"Tier {x}"
+            _, df_clean, kolom_fitur, kolom_identitas = get_clean_data(df_raw)
+            df_clustered, _, _, optimal_k, _ = jalankan_clustering_cached(
+                df_clean, kolom_fitur
+            )
+            cols_cluster_tampil = susun_kolom_tampil(
+                df_clustered,
+                kolom_identitas,
+                kolom_fitur,
+                extra_cols=["PC1", "Level_Tier"],
             )
 
             st.subheader(f"Ringkasan Distribusi {optimal_k} Tier Kemampuan")
             tier_cols = st.columns(optimal_k)
             for i in range(optimal_k):
                 t_name = f"Tier {i+1}"
-                jml_t = len(df_clean[df_clean["Level_Tier"] == t_name])
-                pct_t = (jml_t / len(df_clean)) * 100
+                jml_t = len(df_clustered[df_clustered["Level_Tier"] == t_name])
+                pct_t = (jml_t / len(df_clustered)) * 100
                 with tier_cols[i]:
                     st.metric(
                         label=f"{t_name} Capaian",
@@ -1078,22 +1243,27 @@ elif st.session_state["active_tab"] == "clustering":
             st.markdown("---")
             st.subheader("Daftar Mahasiswa Berdasarkan Filter Tier")
 
-            list_opsi_tier = ["Semua Tier"] + [f"Tier {i+1}" for i in range(optimal_k)]
+            list_opsi_tier = ["Semua Tier"] + [
+                f"Tier {i+1}" for i in range(optimal_k)
+            ]
             pilih_filter_tier = st.selectbox(
                 "Filter Tabel Berdasarkan Kategori Tier:",
                 list_opsi_tier,
             )
 
             if pilih_filter_tier == "Semua Tier":
-                df_tabel_tampil = df_clean
+                df_tabel_tampil = df_clustered
             else:
-                df_tabel_tampil = df_clean[df_clean["Level_Tier"] == pilih_filter_tier]
+                df_tabel_tampil = df_clustered[
+                    df_clustered["Level_Tier"] == pilih_filter_tier
+                ]
 
             st.markdown(
-                f"Menampilkan **{len(df_tabel_tampil)} mahasiswa** untuk kategori: **{pilih_filter_tier}**"
+                f"Menampilkan **{len(df_tabel_tampil)} mahasiswa** untuk"
+                f" kategori: **{pilih_filter_tier}**"
             )
             st.dataframe(
-                df_tabel_tampil[kolom_identitas + kolom_fitur + ["PC1", "Level_Tier"]],
+                df_tabel_tampil[cols_cluster_tampil],
                 use_container_width=True,
                 height=400,
             )
@@ -1102,9 +1272,7 @@ elif st.session_state["active_tab"] == "clustering":
             st.subheader("Ekspor Laporan Akhir Clustering")
 
             output = io.BytesIO()
-            tabel_hasil_akhir = df_clean[
-                kolom_identitas + kolom_fitur + ["PC1", "Level_Tier"]
-            ].copy()
+            tabel_hasil_akhir = df_clustered[cols_cluster_tampil].copy()
 
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
                 tabel_hasil_akhir.to_excel(
@@ -1122,16 +1290,13 @@ elif st.session_state["active_tab"] == "clustering":
                 ),
             )
 
-# ==========================================
-# HALAMAN 8: INTERPRETASI HASIL
-# ==========================================
 elif st.session_state["active_tab"] == "interpretasi":
     st.markdown(
         """
         <div class="page-header-box">
-            <span class="folder-tag">TAHAP 08 • ANALISIS FREKUENSI, JENJANG D3/D4 & TAHUN TES</span>
-            <h2 class="section-heading">Interpretasi Hasil Klasterisasi Berbasis Frekuensi & Sebaran Spesifik</h2>
-            <p class="section-desc">Analisis profil mendalam menggunakan frekuensi subtes dengan capaian terendah, perbandingan performa subtes antara jenjang D3 dan D4, visualisasi proporsi, distribusi tahun tes, serta matriks kerentanan program studi.</p>
+            <span class="folder-tag">TAHAP 08 • FINAL CENTROID, KELEMAHAN SUBTES & PRODI TERBANYAK</span>
+            <h2 class="section-heading">Interpretasi Hasil Klasterisasi TOEFL</h2>
+            <p class="section-desc">Menampilkan Final Centroid tiap tier, 2 subtes dengan centroid terendah pada masing-masing tier, Program Studi terbanyak pada subtes terendah tersebut, serta sebaran persentase tiap Prodi per Tier.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1144,360 +1309,410 @@ elif st.session_state["active_tab"] == "interpretasi":
     else:
         df_raw = load_toefl_data(st.session_state["uploaded_file_cache"])
         if not df_raw.empty:
-            _, df_clean, kolom_fitur, kolom_identitas = preprocess_toefl_data(df_raw)
-
-            X = df_clean[kolom_fitur]
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(X)
-
-            pca = PCA(n_components=1)
-            df_clean["PC1"] = pca.fit_transform(X_scaled)
-
-            inertia = []
-            K_range = list(range(1, 8))
-            for k in K_range:
-                km = KMeans(n_clusters=k, random_state=42, n_init=10)
-                km.fit(X_scaled)
-                inertia.append(km.inertia_)
-
-            optimal_k = find_optimal_k(K_range, inertia)
-
-            kmeans = KMeans(n_clusters=optimal_k, random_state=42, n_init=10)
-            df_clean["Klaster"] = kmeans.fit_predict(df_clean[["PC1"]])
-
-            cluster_means = df_clean.groupby("Klaster")["PC1"].mean().sort_values()
-            rank_map = {
-                old_cluster: i + 1 for i, old_cluster in enumerate(cluster_means.index)
-            }
-            df_clean["Tier_Rank"] = df_clean["Klaster"].map(rank_map)
-            df_clean["Level_Tier"] = df_clean["Tier_Rank"].apply(
-                lambda x: f"Tier {x}"
+            _, df_clean, kolom_fitur, kolom_identitas = get_clean_data(df_raw)
+            df_clustered, _, _, optimal_k, df_centroids = jalankan_clustering_cached(
+                df_clean, kolom_fitur
             )
 
-            # Tentukan subtes terlemah per mahasiswa
             subtes_cols = ["Section 1", "Section 2", "Section 3"]
-            df_clean["Subtes_Terlemah_Mhs"] = df_clean[subtes_cols].idxmin(axis=1)
-
-            # Deteksi Jenjang (D3 vs D4)
-            if "Prodi" in df_clean.columns:
-                df_clean["Jenjang"] = df_clean["Prodi"].apply(
-                    lambda x: "D3"
-                    if str(x).strip().upper().startswith("D3")
-                    else ("D4" if str(x).strip().upper().startswith("D4") else "Lainnya")
-                )
-            else:
-                df_clean["Jenjang"] = "Tidak Diketahui"
-
-            dak_tier_list = [f"Tier {i+1}" for i in range(optimal_k)]
-            pilih_tier_tampil = st.selectbox(
-                "Pilih Tier untuk Menganalisis Frekuensi Subtes, Perbandingan D3 vs D4 & Tahun Tes:",
-                dak_tier_list,
+            df_clustered["Section_Terlemah"] = df_clustered[subtes_cols].idxmin(
+                axis=1
             )
 
-            df_filtered_tier = df_clean[
-                df_clean["Level_Tier"] == pilih_tier_tampil
-            ].copy()
+            warna_sec = {
+                "Section 1": "#10C35D",
+                "Section 2": "#3A86FF",
+                "Section 3": "#FF8A4C",
+            }
+            judul_sec = {
+                "Section 1": "Section 1 (Listening)",
+                "Section 2": "Section 2 (Structure)",
+                "Section 3": "Section 3 (Reading)",
+            }
 
-            if not df_filtered_tier.empty:
-                total_mhs_tier = len(df_filtered_tier)
+            # =============================================================
+            # BAGIAN 1: FINAL CENTROID TIAP TIER
+            # =============================================================
+            st.subheader("1. Final Centroid (Titik Pusat Akhir Tiap Tier)")
+            st.markdown(
+                "Tabel berikut menampilkan koordinat **Final Centroid** dari"
+                " algoritma K-Means pada setiap tier, baik dalam **skala skor"
+                " TOEFL asli** maupun **nilai terstandarisasi (Z-score)** yang"
+                " digunakan saat perhitungan jarak:"
+            )
+            st.dataframe(df_centroids, use_container_width=True, hide_index=True)
 
-                freq_subtes = df_filtered_tier["Subtes_Terlemah_Mhs"].value_counts()
-                subtes_paling_sering_rendah = (
-                    freq_subtes.idxmax() if not freq_subtes.empty else "-"
+            cols_centroid_sub = [
+                f"Centroid {c}"
+                for c in subtes_cols
+                if f"Centroid {c}" in df_centroids.columns
+            ]
+            if cols_centroid_sub:
+                df_cent_melt = df_centroids.melt(
+                    id_vars=["Tier"],
+                    value_vars=cols_centroid_sub,
+                    var_name="Subtes",
+                    value_name="Skor Centroid",
                 )
-                jumlah_rendah_tertinggi = (
-                    freq_subtes.max() if not freq_subtes.empty else 0
+                df_cent_melt["Subtes"] = df_cent_melt["Subtes"].str.replace(
+                    "Centroid ", "", regex=False
                 )
-                pct_rendah_tertinggi = (jumlah_rendah_tertinggi / total_mhs_tier) * 100
+                fig_cent = px.bar(
+                    df_cent_melt,
+                    x="Tier",
+                    y="Skor Centroid",
+                    color="Subtes",
+                    barmode="group",
+                    text="Skor Centroid",
+                    color_discrete_map=warna_sec,
+                    height=320,
+                )
+                fig_cent.update_traces(
+                    texttemplate="%{text:.2f}", textposition="outside"
+                )
+                fig_cent.update_layout(
+                    paper_bgcolor="#FFFFFF",
+                    plot_bgcolor="#F8FAFC",
+                    font=dict(color="#0A3D2E"),
+                    yaxis=dict(
+                        range=[0, max(df_cent_melt["Skor Centroid"]) * 1.18],
+                        color="#0A3D2E",
+                    ),
+                    xaxis=dict(color="#0A3D2E"),
+                )
+                st.plotly_chart(fig_cent, use_container_width=True)
 
-                prodi_terbanyak = df_filtered_tier["Prodi"].value_counts()
-                prodi_paling_rentan = (
-                    prodi_terbanyak.idxmax() if not prodi_terbanyak.empty else "-"
+            st.markdown("---")
+
+            # =============================================================
+            # BAGIAN 2: 2 SUBTES CENTROID TERENDAH & PRODI TERBANYAK PER TIER
+            # =============================================================
+            st.subheader(
+                "2. Dua Subtes Centroid Terendah per Tier & Prodi Terbanyaknya"
+            )
+            st.markdown(
+                "Berdasarkan nilai **Final Centroid** di atas, dipilih **2"
+                " subtes dengan centroid terendah** pada masing-masing tier,"
+                " lalu dipetakan program studi dengan jumlah mahasiswa terbanyak"
+                " yang lemah pada kedua subtes tersebut:"
+            )
+
+            ringkasan_2_terendah = []
+
+            for idx_t in range(1, optimal_k + 1):
+                t_label = f"Tier {idx_t}"
+                sub_t = df_clustered[df_clustered["Level_Tier"] == t_label].copy()
+                row_c = df_centroids[df_centroids["Tier"] == t_label]
+                total_t = len(sub_t)
+
+                if row_c.empty or total_t == 0:
+                    continue
+
+                r_cent = row_c.iloc[0]
+                sec_terurut = sorted(
+                    subtes_cols,
+                    key=lambda s: float(r_cent[f"Centroid {s}"]),
                 )
-                jml_prodi_rentan = (
-                    prodi_terbanyak.max() if not prodi_terbanyak.empty else 0
+                dua_sec_rendah = sec_terurut[:2]
+
+                if idx_t == 1:
+                    badge_tier = "Prioritas Utama (Capaian Terendah)"
+                elif idx_t == optimal_k:
+                    badge_tier = "Capaian Tertinggi"
+                else:
+                    badge_tier = "Kelompok Menengah"
+
+                st.markdown(
+                    f"### {t_label} — {badge_tier} ({total_t} Mahasiswa)"
+                )
+                st.markdown(
+                    f"Dua subtes dengan nilai centroid terendah pada **{t_label}**: "
+                    f"**{judul_sec[dua_sec_rendah[0]]}** "
+                    f"(Centroid: **{r_cent[f'Centroid {dua_sec_rendah[0]}']:.2f}**) dan "
+                    f"**{judul_sec[dua_sec_rendah[1]]}** "
+                    f"(Centroid: **{r_cent[f'Centroid {dua_sec_rendah[1]}']:.2f}**)"
                 )
 
-                min_total = df_filtered_tier["Total"].min()
-                max_total = df_filtered_tier["Total"].max()
-                mean_total = df_filtered_tier["Total"].mean()
+                cols_dua = st.columns(2)
+                info_prodi_list = []
+
+                for i_s, sec_name in enumerate(dua_sec_rendah):
+                    df_sec_lemah = sub_t[sub_t["Section_Terlemah"] == sec_name]
+                    jml_lemah = len(df_sec_lemah)
+                    pct_lemah_tier = (
+                        (jml_lemah / total_t * 100) if total_t > 0 else 0
+                    )
+
+                    with cols_dua[i_s]:
+                        if "Prodi" in df_sec_lemah.columns and not df_sec_lemah.empty:
+                            vc_p = df_sec_lemah["Prodi"].value_counts()
+                            prodi_top = vc_p.index[0]
+                            jml_top = int(vc_p.iloc[0])
+                            pct_top = (
+                                (jml_top / jml_lemah * 100)
+                                if jml_lemah > 0
+                                else 0
+                            )
+
+                            st.metric(
+                                label=(
+                                    f"{judul_sec[sec_name]} • Centroid:"
+                                    f" {r_cent[f'Centroid {sec_name}']:.2f}"
+                                    f" ({jml_lemah} mhs / {pct_lemah_tier:.1f}%)"
+                                ),
+                                value=prodi_top,
+                                delta=(
+                                    f"Terbanyak: {jml_top} mhs ({pct_top:.1f}%"
+                                    f" dari {jml_lemah} mhs)"
+                                ),
+                            )
+                            info_prodi_list.append(
+                                f"{sec_name}: {prodi_top} ({jml_top} mhs)"
+                            )
+
+                            df_top5 = vc_p.head(5).reset_index()
+                            df_top5.columns = ["Prodi", "Jumlah"]
+
+                            fig_2r = px.bar(
+                                df_top5,
+                                x="Jumlah",
+                                y="Prodi",
+                                orientation="h",
+                                text="Jumlah",
+                                color_discrete_sequence=[warna_sec[sec_name]],
+                                height=210,
+                            )
+                            fig_2r.update_traces(
+                                textposition="outside", cliponaxis=False
+                            )
+                            fig_2r.update_yaxes(
+                                autorange="reversed",
+                                title="",
+                                color="#0A3D2E",
+                                tickfont=dict(color="#0A3D2E", size=10),
+                            )
+                            fig_2r.update_xaxes(
+                                title="Jumlah Mahasiswa",
+                                range=[0, max(jml_top * 1.28, 3)],
+                                color="#0A3D2E",
+                                tickfont=dict(color="#0A3D2E", size=10),
+                            )
+                            fig_2r.update_layout(
+                                paper_bgcolor="#FFFFFF",
+                                plot_bgcolor="#F8FAFC",
+                                font=dict(color="#0A3D2E"),
+                                margin=dict(l=5, r=15, t=8, b=8),
+                            )
+                            st.plotly_chart(fig_2r, use_container_width=True)
+                        else:
+                            st.metric(
+                                label=(
+                                    f"{judul_sec[sec_name]} • Centroid:"
+                                    f" {r_cent[f'Centroid {sec_name}']:.2f}"
+                                ),
+                                value="0 Mhs",
+                                delta="Tidak ada data prodi",
+                            )
+                            info_prodi_list.append(f"{sec_name}: -")
+
+                ringkasan_2_terendah.append({
+                    "Tier": t_label,
+                    "Total Mhs": f"{total_t} mhs",
+                    "2 Subtes Centroid Terendah": (
+                        f"{dua_sec_rendah[0]} ({r_cent[f'Centroid {dua_sec_rendah[0]}']:.2f}), "
+                        f"{dua_sec_rendah[1]} ({r_cent[f'Centroid {dua_sec_rendah[1]}']:.2f})"
+                    ),
+                    "Prodi Terbanyak per Subtes Rendah": " | ".join(
+                        info_prodi_list
+                    ),
+                })
+
+                cols_tampil_t = susun_kolom_tampil(
+                    sub_t,
+                    kolom_identitas,
+                    kolom_fitur,
+                    extra_cols=["Section_Terlemah", "Level_Tier"],
+                )
+                with st.expander(
+                    f"Lihat Data Mahasiswa {t_label} ({total_t} Mahasiswa)"
+                ):
+                    st.dataframe(sub_t[cols_tampil_t], use_container_width=True)
+
+                st.markdown("<br>", unsafe_allow_html=True)
+
+            if ringkasan_2_terendah:
+                st.subheader(
+                    "3. Tabel Rekapitulasi 2 Subtes Terendah & Prodi Terbanyak"
+                )
+                st.dataframe(
+                    pd.DataFrame(ringkasan_2_terendah),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            st.markdown("---")
+
+            # =============================================================
+            # BAGIAN 4: TABEL RINGKAS PERSENTASE SETIAP PRODI PER TIER
+            # =============================================================
+            st.subheader(
+                "4. Sebaran Persentase Setiap Program Studi per Tier"
+            )
+            st.markdown(
+                "Tabel berikut merangkum persentase dan jumlah mahasiswa pada"
+                " setiap Program Studi yang masuk ke masing-masing Tier"
+                " (total per Program Studi = **100%**):"
+            )
+
+            if "Prodi" in df_clustered.columns:
+                tier_order = [f"Tier {i}" for i in range(1, optimal_k + 1)]
+
+                ct_count = pd.crosstab(
+                    df_clustered["Prodi"], df_clustered["Level_Tier"]
+                ).reindex(columns=tier_order, fill_value=0)
+
+                ct_pct = (
+                    pd.crosstab(
+                        df_clustered["Prodi"],
+                        df_clustered["Level_Tier"],
+                        normalize="index",
+                    ).reindex(columns=tier_order, fill_value=0)
+                    * 100
+                )
+
+                df_ringkas = pd.DataFrame({
+                    "Program Studi": ct_count.index,
+                    "Total Mhs": ct_count.sum(axis=1).values,
+                    "_sort_t1": (
+                        ct_pct["Tier 1"].values
+                        if "Tier 1" in ct_pct.columns
+                        else ct_count.sum(axis=1).values
+                    ),
+                })
+
+                for t_col in tier_order:
+                    df_ringkas[t_col] = [
+                        f"<strong>{p:.1f}%</strong> ({c} mhs)"
+                        for p, c in zip(ct_pct[t_col], ct_count[t_col])
+                    ]
+
+                df_ringkas = (
+                    df_ringkas.sort_values(
+                        by=["_sort_t1", "Total Mhs"], ascending=[False, False]
+                    )
+                    .drop(columns=["_sort_t1"])
+                    .reset_index(drop=True)
+                )
+
+                headers = ["Program Studi", "Total Mhs"] + tier_order
+                th_html = "".join(f"<th>{h}</th>" for h in headers)
+
+                rows_html_list = []
+                for _, r in df_ringkas.iterrows():
+                    tds = [
+                        f"<td>{r['Program Studi']}</td>",
+                        f"<td>{int(r['Total Mhs'])}</td>",
+                    ]
+                    for t_col in tier_order:
+                        tds.append(f"<td>{r[t_col]}</td>")
+                    rows_html_list.append(f"<tr>{''.join(tds)}</tr>")
+
+                tbody_html = "".join(rows_html_list)
 
                 st.markdown(
                     f"""
-                    <div class="paper-card">
-                        <h4>Ringkasan Statistik Analisis Mendalam ({pilih_tier_tampil})</h4>
-                        <ul>
-                            <li><b>Total Anggota Populasi Tier:</b> {total_mhs_tier} mahasiswa ({total_mhs_tier/len(df_clean)*100:.1f}% dari total keseluruhan mahasiswa).</li>
-                            <li><b>Subtes dengan Capaian Terendah (Modus Frekuensi):</b> Sebanyak <b>{jumlah_rendah_tertinggi} mahasiswa ({pct_rendah_tertinggi:.1f}%)</b> di {pilih_tier_tampil} paling sering mencatatkan skor terendah pada modul <b>{subtes_paling_sering_rendah}</b>.</li>
-                            <li><b>Program Studi Paling Rentan / Mendominasi:</b> Program Studi <b>{prodi_paling_rentan}</b> mencatatkan konsentrasi terbanyak di tier ini dengan jumlah <b>{jml_prodi_rentan} mahasiswa</b>.</li>
-                            <li><b>Rentang & Rata-Rata Skor Komposit:</b> Skor total pada tier ini berkisar antara <b>{min_total} hingga {max_total}</b> dengan rata-rata komposit sebesar <b>{mean_total:.1f}</b>.</li>
-                        </ul>
+                    <style>
+                    .prodi-tier-wrap {{
+                        max-height: 420px;
+                        overflow-y: auto;
+                        overflow-x: auto;
+                        border: 1px solid #E5E7EB;
+                        border-radius: 8px;
+                        background-color: #FFFFFF;
+                    }}
+                    .prodi-tier-table {{
+                        width: 100%;
+                        border-collapse: collapse;
+                        font-size: 0.9rem;
+                        color: #0A3D2E;
+                    }}
+                    .prodi-tier-table th {{
+                        position: sticky;
+                        top: 0;
+                        background-color: #F9FAFB;
+                        color: #4B5563;
+                        font-weight: 600;
+                        text-align: left;
+                        padding: 10px 14px;
+                        border-bottom: 1px solid #E5E7EB;
+                        z-index: 1;
+                    }}
+                    .prodi-tier-table td {{
+                        text-align: left;
+                        padding: 9px 14px;
+                        border-bottom: 1px solid #F3F4F6;
+                        color: #0A3D2E;
+                    }}
+                    .prodi-tier-table tr:hover td {{
+                        background-color: #F8FAFC;
+                    }}
+                    </style>
+                    <div class="prodi-tier-wrap">
+                        <table class="prodi-tier-table">
+                            <thead><tr>{th_html}</tr></thead>
+                            <tbody>{tbody_html}</tbody>
+                        </table>
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
+                
+            st.markdown("---")
 
-                st.markdown("<br>", unsafe_allow_html=True)
+            # =============================================================
+            # BAGIAN 5: INSIGHT UNTUK MITRA BERDASARKAN FINAL CENTROID
+            # =============================================================
+            st.subheader("5. Insight untuk Mitra")
 
-                # BARIS GRAFIK 1: FREKUENSI SUBTES TERENDAH & DISTRIBUSI TAHUN TES
-                col_f1, col_f2 = st.columns(2)
+            df_t1 = df_clustered[df_clustered["Level_Tier"] == "Tier 1"]
+            row_c1 = df_centroids[df_centroids["Tier"] == "Tier 1"]
 
-                with col_f1:
-                    st.subheader(
-                        f"Frekuensi Subtes dengan Capaian Terendah di {pilih_tier_tampil}"
-                    )
-                    df_freq_chart = freq_subtes.reset_index()
-                    df_freq_chart.columns = ["Subtes TOEFL", "Jumlah Mahasiswa"]
+            if not df_t1.empty and not row_c1.empty:
+                jml_t1 = len(df_t1)
+                r1 = row_c1.iloc[0]
+                dua_sec_t1 = sorted(
+                    subtes_cols,
+                    key=lambda s: float(r1[f"Centroid {s}"]),
+                )[:2]
 
-                    fig_freq = px.bar(
-                        df_freq_chart,
-                        x="Subtes TOEFL",
-                        y="Jumlah Mahasiswa",
-                        text="Jumlah Mahasiswa",
-                        color="Subtes TOEFL",
-                        color_discrete_map={
-                            "Section 1": "#10C35D",
-                            "Section 2": "#3A86FF",
-                            "Section 3": "#FF8A4C",
-                        },
-                        height=360,
-                    )
-                    fig_freq.update_traces(textposition="outside")
-                    fig_freq.update_layout(
-                        paper_bgcolor="#FFFFFF",
-                        plot_bgcolor="#F8FAFC",
-                        font=dict(color="#0A3D2E"),
-                        xaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                        yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                        showlegend=False,
-                    )
-                    st.plotly_chart(fig_freq, use_container_width=True)
-
-                with col_f2:
-                    st.subheader(
-                        f"Distribusi Tahun Pelaksanaan Tes di {pilih_tier_tampil}"
-                    )
-                    if "Tahun_Tes" in df_filtered_tier.columns:
-                        df_tahun_chart = (
-                            df_filtered_tier["Tahun_Tes"].value_counts().reset_index()
+                detail_dua_t1 = []
+                for sec_k in dua_sec_t1:
+                    sub_sec_t1 = df_t1[df_t1["Section_Terlemah"] == sec_k]
+                    jml_s = len(sub_sec_t1)
+                    if "Prodi" in sub_sec_t1.columns and not sub_sec_t1.empty:
+                        vc_ps = sub_sec_t1["Prodi"].value_counts()
+                        p_top = vc_ps.index[0]
+                        c_top = int(vc_ps.iloc[0])
+                        detail_dua_t1.append(
+                            f"<b>{sec_k}</b> (Centroid {r1[f'Centroid {sec_k}']:.2f},"
+                            f" lemah {jml_s} mhs — terbanyak dari <b>{p_top}</b>"
+                            f" sebanyak <b>{c_top} mhs</b>)"
                         )
-                        df_tahun_chart.columns = ["Tahun Tes", "Jumlah Mahasiswa"]
-                        df_tahun_chart = df_tahun_chart.sort_values("Tahun Tes")
-
-                        fig_tahun = px.bar(
-                            df_tahun_chart,
-                            x="Tahun Tes",
-                            y="Jumlah Mahasiswa",
-                            text="Jumlah Mahasiswa",
-                            color_discrete_sequence=["#FFA94D"],
-                            height=360,
-                        )
-                        fig_tahun.update_traces(textposition="outside")
-                        fig_tahun.update_layout(
-                            xaxis=dict(type="category", color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                            yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                            paper_bgcolor="#FFFFFF",
-                            plot_bgcolor="#F8FAFC",
-                            font=dict(color="#0A3D2E"),
-                        )
-                        st.plotly_chart(fig_tahun, use_container_width=True)
-
-                st.markdown("---")
-
-                # BARIS GRAFIK 2: PROPORSI JENJANG (D3 vs D4) & PERBANDINGAN RATA-RATA SUBTES D3 VS D4
-                col_v1, col_v2 = st.columns(2)
-
-                with col_v1:
-                    st.subheader(
-                        f"Proporsi Jenjang Pendidikan (D3 vs D4) di {pilih_tier_tampil}"
-                    )
-                    df_jenjang_chart = (
-                        df_filtered_tier["Jenjang"].value_counts().reset_index()
-                    )
-                    df_jenjang_chart.columns = ["Jenjang", "Jumlah Mahasiswa"]
-
-                    fig_jenjang = px.pie(
-                        df_jenjang_chart,
-                        names="Jenjang",
-                        values="Jumlah Mahasiswa",
-                        hole=0.4,
-                        color_discrete_sequence=["#3B82F6", "#10C35D", "#FF8A4C"],
-                        height=380,
-                    )
-                    fig_jenjang.update_layout(
-                        paper_bgcolor="#FFFFFF",
-                        plot_bgcolor="#F8FAFC",
-                        font=dict(color="#0A3D2E"),
-                    )
-                    st.plotly_chart(fig_jenjang, use_container_width=True)
-
-                with col_v2:
-                    st.subheader(
-                        f"Perbandingan Rata-Rata Subtes D3 vs D4 di {pilih_tier_tampil}"
-                    )
-                    if "Jenjang" in df_filtered_tier.columns:
-                        df_d3_d4_subtes = (
-                            df_filtered_tier.groupby("Jenjang")[
-                                ["Section 1", "Section 2", "Section 3", "Total"]
-                            ]
-                            .mean()
-                            .reset_index()
-                        )
-                        df_d3_d4_melted = df_d3_d4_subtes.melt(
-                            id_vars="Jenjang",
-                            value_vars=["Section 1", "Section 2", "Section 3"],
-                            var_name="Subtes",
-                            value_name="Skor Rata-Rata",
+                    else:
+                        detail_dua_t1.append(
+                            f"<b>{sec_k}</b> (Centroid {r1[f'Centroid {sec_k}']:.2f},"
+                            f" lemah {jml_s} mhs)"
                         )
 
-                        fig_comp = px.bar(
-                            df_d3_d4_melted,
-                            x="Subtes",
-                            y="Skor Rata-Rata",
-                            color="Jenjang",
-                            barmode="group",
-                            text="Skor Rata-Rata",
-                            color_discrete_map={"D3": "#3B82F6", "D4": "#10C35D"},
-                            height=380,
-                        )
-                        fig_comp.update_traces(
-                            texttemplate="%{text:.1f}", textposition="outside"
-                        )
-                        fig_comp.update_layout(
-                            paper_bgcolor="#FFFFFF",
-                            plot_bgcolor="#F8FAFC",
-                            font=dict(color="#0A3D2E"),
-                            xaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                            yaxis=dict(color="#0A3D2E", tickfont=dict(color="#0A3D2E"), title_font=dict(color="#0A3D2E")),
-                        )
-                        st.plotly_chart(fig_comp, use_container_width=True)
-
-                st.markdown("---")
-
-                # BARIS GRAFIK 3: TOP 5 PRODI PENYUMBANG & ANALISIS KERENTANAN SUBTES TOP 5 PRODI
-                st.subheader(
-                    f"Ringkasan & Kerentanan Subtes Top 5 Program Studi di {pilih_tier_tampil}"
-                )
                 st.markdown(
-                    "Bandingkan jumlah penyumbang terbanyak di sisi kiri dengan rincian frekuensi subtes capaian terendah pada 5 program studi yang sama di sisi kanan:"
-                )
-
-                if "Prodi" in df_filtered_tier.columns:
-                    # Urutkan dari jumlah terbesar ke terkecil (atas ke bawah)
-                    df_prodi_top = (
-                        df_filtered_tier["Prodi"]
-                        .value_counts()
-                        .head(5)
-                        .reset_index()
-                    )
-                    df_prodi_top.columns = ["Program Studi", "Jumlah Mahasiswa"]
-                    df_prodi_top = df_prodi_top.sort_values(
-                        "Jumlah Mahasiswa", ascending=False
-                    )
-
-                    urutan_terbesar_ke_terkecil = df_prodi_top[
-                        "Program Studi"
-                    ].tolist()
-
-                    df_validasi_prodi = (
-                        df_filtered_tier.groupby(["Prodi", "Subtes_Terlemah_Mhs"])
-                        .size()
-                        .reset_index(name="Jumlah_Mahasiswa")
-                    )
-                    df_validasi_top = df_validasi_prodi[
-                        df_validasi_prodi["Prodi"].isin(
-                            urutan_terbesar_ke_terkecil
-                        )
-                    ]
-
-                    col_p5_1, col_p5_2 = st.columns(2)
-
-                    with col_p5_1:
-                        st.markdown(
-                            f"**Top 5 Program Studi Penyumbang ({pilih_tier_tampil})**"
-                        )
-                        fig_prodi = px.bar(
-                            df_prodi_top,
-                            x="Jumlah Mahasiswa",
-                            y="Program Studi",
-                            orientation="h",
-                            text="Jumlah Mahasiswa",
-                            color_discrete_sequence=["#B197FC"],
-                            height=440,
-                        )
-                        fig_prodi.update_traces(textposition="outside")
-                        fig_prodi.update_yaxes(
-                            categoryorder="array",
-                            categoryarray=urutan_terbesar_ke_terkecil,
-                            autorange="reversed",
-                            color="#0A3D2E",
-                            tickfont=dict(color="#0A3D2E"),
-                            title_font=dict(color="#0A3D2E"),
-                        )
-                        fig_prodi.update_xaxes(
-                            color="#0A3D2E",
-                            tickfont=dict(color="#0A3D2E"),
-                            title_font=dict(color="#0A3D2E"),
-                        )
-                        fig_prodi.update_layout(
-                            paper_bgcolor="#FFFFFF",
-                            plot_bgcolor="#F8FAFC",
-                            font=dict(color="#0A3D2E"),
-                        )
-                        st.plotly_chart(fig_prodi, use_container_width=True)
-
-                    with col_p5_2:
-                        st.markdown(
-                            f"**Kerentanan Subtes Top 5 Prodi ({pilih_tier_tampil})**"
-                        )
-                        fig_val_prodi = px.bar(
-                            df_validasi_top,
-                            x="Jumlah_Mahasiswa",
-                            y="Prodi",
-                            color="Subtes_Terlemah_Mhs",
-                            barmode="group",
-                            orientation="h",
-                            text="Jumlah_Mahasiswa",
-                            color_discrete_map={
-                                "Section 1": "#10C35D",
-                                "Section 2": "#3A86FF",
-                                "Section 3": "#FF8A4C",
-                            },
-                            labels={
-                                "Jumlah_Mahasiswa": "Jumlah Mahasiswa",
-                                "Prodi": "Program Studi",
-                                "Subtes_Terlemah_Mhs": "Subtes Capaian Terendah",
-                            },
-                            height=440,
-                        )
-                        fig_val_prodi.update_traces(textposition="outside")
-                        fig_val_prodi.update_yaxes(
-                            categoryorder="array",
-                            categoryarray=urutan_terbesar_ke_terkecil,
-                            autorange="reversed",
-                            color="#0A3D2E",
-                            tickfont=dict(color="#0A3D2E"),
-                            title_font=dict(color="#0A3D2E"),
-                        )
-                        fig_val_prodi.update_xaxes(
-                            color="#0A3D2E",
-                            tickfont=dict(color="#0A3D2E"),
-                            title_font=dict(color="#0A3D2E"),
-                        )
-                        fig_val_prodi.update_layout(
-                            paper_bgcolor="#FFFFFF",
-                            plot_bgcolor="#F8FAFC",
-                            font=dict(color="#0A3D2E"),
-                        )
-                        st.plotly_chart(fig_val_prodi, use_container_width=True)
-
-                st.subheader(f"Daftar Mahasiswa Anggota {pilih_tier_tampil} (Tabel Detail)")
-                st.dataframe(
-                    df_filtered_tier[
-                        kolom_identitas
-                        + ["Jenjang"]
-                        + kolom_fitur
-                        + ["Subtes_Terlemah_Mhs", "PC1", "Level_Tier"]
-                    ],
-                    use_container_width=True,
+                    f"""
+                    <div class="paper-card">
+                        <h4>Insight Fakta untuk Mitra Berdasarkan Final Centroid</h4>
+                        <ul>
+                            <li><b>Prioritas Utama Tier 1 ({jml_t1} mhs):</b> Berdasarkan nilai Final Centroid terendah, dua titik kelemahan utama pada Tier 1 adalah {detail_dua_t1[0]} dan {detail_dua_t1[1]}.</li>
+                            <li><b>Perbedaan Karakteristik Antar-Tier:</b> Setiap tier memiliki kombinasi 2 subtes centroid terendah dan sebaran Program Studi yang berbeda (sebagaimana terangkum pada Tabel Rekapitulasi di atas), sehingga program penguatan TOEFL oleh UPA Bahasa dapat difokuskan sesuai kebutuhan subtes dan Program Studi pada masing-masing tier.</li>
+                        </ul>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
                 )
